@@ -1,0 +1,199 @@
+<!doctype html>
+
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MovieShare — Simple HTML MVP</title>
+  <meta name="description" content="Upload and play movies (MVP). Requires a backend for presigned uploads and movie list." />
+  <!-- hls.js (for non-Safari browsers) -->
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.4.0/dist/hls.min.js"></script>
+  <style>
+    :root{--bg:#f6f8fb;--card:#fff;--muted:#6b7280;--accent:#0f172a}
+    *{box-sizing:border-box}
+    body{font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial;margin:0;background:var(--bg);color:var(--accent)}
+    .wrap{max-width:1100px;margin:36px auto;padding:16px}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
+    h1{font-size:20px;margin:0}
+    .card{background:var(--card);border-radius:12px;padding:14px;box-shadow:0 6px 18px rgba(15,23,42,0.06)}
+    .upload-row{display:flex;gap:12px;align-items:center}
+    .btn{background:#0f172a;color:white;padding:8px 12px;border-radius:8px;border:0;cursor:pointer}
+    .muted{color:var(--muted);font-size:13px}
+    .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin-top:14px}
+    .tile{background:#fff;border-radius:8px;overflow:hidden;cursor:pointer;box-shadow:0 4px 12px rgba(2,6,23,0.04)}
+    .tile img{width:100%;height:100px;object-fit:cover;display:block}
+    .tile .meta{padding:8px}
+    .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:18px}
+    .player-box{width:100%;max-width:900px;background:#000;border-radius:10px;overflow:hidden}
+    video{width:100%;height:520px;background:#000;display:block}
+    .footer{margin-top:16px;font-size:13px;color:var(--muted)}
+    .progress{height:6px;background:#eef2ff;border-radius:999px;overflow:hidden}
+    .progress > i{display:block;height:100%;background:#10b981;width:0}
+    input[type=file]{display:none}
+    @media(max-width:640px){video{height:280px}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>MovieShare — HTML MVP</h1>
+      <div class="muted">Upload → Server will transcode to HLS (backend required)</div>
+    </header><section class="card">
+  <div style="display:flex;flex-direction:column;gap:10px">
+    <div class="upload-row">
+      <label class="btn" for="file">Choose movie</label>
+      <input id="file" type="file" accept="video/*" />
+      <button id="startUpload" class="btn" style="background:#0ea5a4">Upload</button>
+      <div style="margin-left:auto;text-align:right">
+        <div class="muted">Server endpoints required: <code>/api/upload</code> (POST) and <code>/api/notify-complete</code></div>
+        <div class="muted">Also <code>/api/movies</code> (GET) to list movies</div>
+      </div>
+    </div>
+
+    <div class="muted">Upload progress</div>
+    <div class="progress"><i id="progressBar"></i></div>
+  </div>
+</section>
+
+<section style="margin-top:18px">
+  <div class="card">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <strong>Available Movies</strong>
+      <button id="refresh" class="btn">Refresh</button>
+    </div>
+    <div id="grid" class="grid" aria-live="polite" style="margin-top:12px">
+      <!-- movie tiles injected here -->
+    </div>
+  </div>
+</section>
+
+<div class="footer">Note: This is a frontend-only MVP. You must provide the backend to return movie metadata and presigned uploads. HLS manifests (m3u8) or direct mp4 URLs are supported.</div>
+
+  </div>  <!-- Player modal (hidden until needed) -->  <div id="modal" class="modal" style="display:none">
+    <div class="player-box">
+      <video id="video" controls playsinline></video>
+    </div>
+  </div>  <script>
+    // ------------------ Config ------------------
+    // Backend endpoints — replace these with your real endpoints
+    const API_MOVIES = '/api/movies';          // GET -> returns [{id,title,posterUrl,manifestUrl,size}]
+    const API_UPLOAD  = '/api/upload';          // POST { filename, size, type } -> { uploadUrl, assetId }
+    const API_NOTIFY  = '/api/notify-complete';// POST { assetId } -> { ok: true }
+
+    // ------------------ Helpers ------------------
+    const $ = (s) => document.querySelector(s);
+    const grid = $('#grid');
+    const fileInput = $('#file');
+    const startBtn = $('#startUpload');
+    const progressBar = $('#progressBar');
+    const modal = $('#modal');
+    const videoEl = $('#video');
+    const refreshBtn = $('#refresh');
+
+    let chosenFile = null;
+    fileInput.addEventListener('change', (e) => { chosenFile = e.target.files && e.target.files[0]; });
+
+    // Fetch movie list and render
+    async function fetchMovies(){
+      grid.innerHTML = '<div class="muted">Loading…</div>';
+      try{
+        const res = await fetch(API_MOVIES);
+        if(!res.ok) throw new Error('Failed to fetch');
+        const data = await res.json();
+        renderMovies(data || []);
+      }catch(err){
+        grid.innerHTML = '<div class="muted">Could not load movies. Ensure backend is running.</div>';
+        console.error(err);
+      }
+    }
+
+    function renderMovies(list){
+      if(!list.length){ grid.innerHTML = '<div class="muted">No movies found.</div>'; return; }
+      grid.innerHTML = '';
+      list.forEach(m => {
+        const div = document.createElement('div'); div.className = 'tile';
+        const img = document.createElement('img'); img.src = m.posterUrl || placeholder(m.title);
+        const meta = document.createElement('div'); meta.className = 'meta';
+        meta.innerHTML = `<div style=\"font-weight:600\">${escapeHtml(m.title)}</div><div class='muted'>${formatBytes(m.size)}</div>`;
+        div.appendChild(img); div.appendChild(meta);
+        div.addEventListener('click', ()=> playMovie(m));
+        grid.appendChild(div);
+      });
+    }
+
+    function placeholder(title){ return 'https://via.placeholder.com/640x360.png?text=' + encodeURIComponent(title || 'Movie'); }
+    function escapeHtml(s){ return (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'})[c]); }
+    function formatBytes(bytes){ if(!bytes) return '-'; if(bytes < 1024) return bytes+' B'; if(bytes < 1024*1024) return Math.round(bytes/1024)+' KB'; return Math.round(bytes/(1024*1024))+' MB'; }
+
+    // Play a movie — supports HLS manifest or direct mp4
+    function playMovie(m){
+      const src = m.manifestUrl || m.url;
+      if(!src) return alert('No playable URL for this asset');
+
+      // show modal
+      modal.style.display = 'flex';
+      // attach video source
+      if(videoEl.canPlayType('application/vnd.apple.mpegurl')){
+        videoEl.src = src;
+        videoEl.play().catch(()=>{});
+      } else if(Hls && Hls.isSupported()){
+        const hls = new Hls();
+        hls.loadSource(src);
+        hls.attachMedia(videoEl);
+        hls.on(Hls.Events.MANIFEST_PARSED, function(){ videoEl.play().catch(()=>{}); });
+        // clean up when modal closed
+        modal._hls = hls;
+      } else {
+        videoEl.src = src; videoEl.play().catch(()=>{});
+      }
+
+      // click outside to close
+      modal.onclick = (ev)=>{ if(ev.target === modal) closeModal(); }
+    }
+
+    function closeModal(){
+      modal.style.display = 'none';
+      videoEl.pause(); videoEl.removeAttribute('src');
+      if(modal._hls){ modal._hls.destroy(); modal._hls = null; }
+    }
+
+    // Upload flow: request presigned URL, upload with PUT, then notify
+    async function startUpload(){
+      if(!chosenFile) return alert('Choose a file first');
+      startBtn.disabled = true; progressBar.style.width = '0%';
+      try{
+        // 1. request upload URL
+        const metaRes = await fetch(API_UPLOAD, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ filename: chosenFile.name, size: chosenFile.size, type: chosenFile.type }) });
+        if(!metaRes.ok) throw new Error('Upload URL request failed');
+        const { uploadUrl, assetId } = await metaRes.json();
+
+        // 2. PUT file with XHR to track progress
+        await new Promise((resolve, reject)=>{
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', uploadUrl);
+          xhr.setRequestHeader('Content-Type', chosenFile.type);
+          xhr.upload.onprogress = (e)=>{ if(e.lengthComputable){ const p = Math.round((e.loaded/e.total)*100); progressBar.style.width = p + '%'; }};
+          xhr.onload = ()=> (xhr.status>=200 && xhr.status<300) ? resolve() : reject(new Error('Upload failed with status '+xhr.status));
+          xhr.onerror = ()=> reject(new Error('Network error during upload'));
+          xhr.send(chosenFile);
+        });
+
+        // 3. notify backend to process asset (transcode to HLS etc.)
+        const notify = await fetch(API_NOTIFY, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ assetId }) });
+        if(!notify.ok) throw new Error('Notify failed');
+
+        alert('Upload finished. Server will process the file and make it available shortly.');
+        // refresh list
+        fetchMovies();
+      }catch(err){
+        console.error(err); alert('Upload error: '+(err.message||err));
+      }finally{ startBtn.disabled = false; }
+    }
+
+    startBtn.addEventListener('click', startUpload);
+    refreshBtn.addEventListener('click', fetchMovies);
+
+    // initial load
+    fetchMovies();
+  </script></body>
+</html>
